@@ -6,11 +6,9 @@ const QRCodeSchema = new mongoose.Schema(
     cnic: { type: String, required: true, index: true },
     event_id: { type: String, default: null },
     purpose: { type: String, default: 'general' },
-
     expires_at: { type: Date, required: true, index: true },
     used_at: { type: Date, default: null },
     used_by_vendor: { type: String, default: null },
-
     is_active: { type: Boolean, default: true, index: true },
     sync_status: {
       type: String,
@@ -18,6 +16,12 @@ const QRCodeSchema = new mongoose.Schema(
       default: 'pending',
     },
     offline_generated: { type: Boolean, default: false },
+    organization_id: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },

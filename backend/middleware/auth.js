@@ -16,20 +16,19 @@ function parseCookieToken(req) {
 }
 
 // Main auth middleware — reads JWT from httpOnly cookie
+// decoded payload: { id, role, email, organization_id }
 function requireAuth(req, res, next) {
   const token = parseCookieToken(req);
   if (!token) return res.status(401).json({ detail: 'Not authenticated.' });
-
   try {
     const decoded = jwt.verify(token, getSecret());
-    req.user = decoded; // { id, role, email }
+    req.user = decoded;
     next();
   } catch (err) {
     return res.status(401).json({ detail: 'Invalid or expired session.' });
   }
 }
 
-// Only super_admin can proceed
 function requireSuperAdmin(req, res, next) {
   if (!req.user || req.user.role !== 'super_admin') {
     return res.status(403).json({ detail: 'Super admin access required.' });
@@ -37,8 +36,6 @@ function requireSuperAdmin(req, res, next) {
   next();
 }
 
-// Legacy: kept so old code that references signAdminToken/requireAdmin doesn't crash
-// but all real auth now goes through requireAuth
 function signAdminToken(payload = {}, expiresIn = '12h') {
   return jwt.sign(payload, getSecret(), { expiresIn });
 }

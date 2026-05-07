@@ -1,19 +1,22 @@
+'use strict';
 const fs = require('fs/promises');
 const Citizen = require('../models/Citizen');
 const QRCode = require('../models/QRCode');
+const Organization = require('../models/Organization');
 const { extractTextLines } = require('../services/ocrService');
 const { parseCnicInformation } = require('../services/cnicParser');
 const { isValidCnic, normalizeCnic } = require('../utils/validators');
 
-function getOwnerId(req) {
-  return req.user ? req.user.id : null;
-}
-
-function ownerFilter(req) {
-  if (req.user && req.user.role === 'organizer') {
-    return { owner_id: req.user.id };
+/** Returns { organization_id } filter for the current user, or {} for super_admin. */
+function orgFilter(req) {
+  if (req.user && req.user.role !== 'super_admin' && req.user.organization_id) {
+    return { organization_id: req.user.organization_id };
   }
   return {};
+}
+
+function getOrgId(req) {
+  return req.user?.organization_id || null;
 }
 
 // POST /upload-cnic
@@ -22,7 +25,7 @@ async function uploadCnic(req, res) {
     return res.status(400).json({ detail: 'No image file uploaded.' });
   }
   const filePath = req.file.path;
-  const ownerId = getOwnerId(req);
+  const orgId = getOrgId(req);
 
   try {
     const lines = await extractTextLines(filePath);
@@ -37,19 +40,30 @@ async function uploadCnic(req, res) {
 
     if (parsed.cnic && isValidCnic(parsed.cnic)) {
       try {
+        const cleanCnic = normalizeCnic(parsed.cnic);
+        const existing = await Citizen.findOne({ cnic: cleanCnic, organization_id: orgId }).lean();
+
         await Citizen.findOneAndUpdate(
-          { cnic: normalizeCnic(parsed.cnic), owner_id: ownerId },
+          { cnic: cleanCnic, organization_id: orgId },
           {
             $set: {
               name: parsed.name || '',
               father_name: parsed.father_name || '',
-              cnic: normalizeCnic(parsed.cnic),
+              cnic: cleanCnic,
               birth_date: parsed.birth_date || '',
-              owner_id: ownerId,
+              organization_id: orgId,
+              owner_id: req.user?.id || null,
             },
           },
           { upsert: true, new: true, setDefaultsOnInsert: true }
         );
+
+        if (!existing && orgId) {
+          await Organization.findByIdAndUpdate(orgId, {
+            $inc: { 'usage.citizens_this_month': 1 },
+          });
+        }
+
         parsed.stored = true;
       } catch (err) {
         parsed.stored = false;
@@ -69,26 +83,26 @@ async function uploadCnic(req, res) {
 // GET /api/citizen-status/:cnic
 async function citizenStatus(req, res) {
   const cnic = normalizeCnic(req.params.cnic);
-
   if (!isValidCnic(cnic)) {
     return res.status(400).json({
       error: 'Invalid CNIC format',
-      message: `CNIC must be exactly 13 digits.`,
+      message: 'CNIC must be exactly 13 digits.',
       registered: false,
     });
   }
 
   try {
-    const filter = { cnic, ...ownerFilter(req) };
+    const filter = { cnic, ...orgFilter(req) };
     const citizen = await Citizen.findOne(filter).lean();
     if (!citizen) {
       return res.json({ registered: false, message: `No citizen found with CNIC: ${cnic}` });
     }
 
     const now = new Date();
+    const qrFilter = { cnic, ...orgFilter(req) };
     const [active_qr_codes, total_qr_codes] = await Promise.all([
-      QRCode.countDocuments({ cnic, is_active: true, expires_at: { $gt: now } }),
-      QRCode.countDocuments({ cnic }),
+      QRCode.countDocuments({ ...qrFilter, is_active: true, expires_at: { $gt: now } }),
+      QRCode.countDocuments(qrFilter),
     ]);
 
     return res.json({
@@ -107,7 +121,7 @@ async function citizenStatus(req, res) {
 // POST /api/citizens
 async function createCitizen(req, res) {
   const { name, father_name, cnic, birth_date } = req.body || {};
-  const ownerId = getOwnerId(req);
+  const orgId = getOrgId(req);
 
   if (!name || !name.trim()) return res.status(400).json({ detail: 'name is required.' });
   if (!cnic) return res.status(400).json({ detail: 'cnic is required.' });
@@ -118,7 +132,7 @@ async function createCitizen(req, res) {
   }
 
   try {
-    const existing = await Citizen.findOne({ cnic: cleanCnic, owner_id: ownerId }).lean();
+    const existing = await Citizen.findOne({ cnic: cleanCnic, organization_id: orgId }).lean();
     if (existing) return res.status(409).json({ detail: 'A citizen with this CNIC already exists.' });
 
     const citizen = await Citizen.create({
@@ -126,8 +140,15 @@ async function createCitizen(req, res) {
       father_name: (father_name || '').trim(),
       cnic: cleanCnic,
       birth_date: birth_date || '',
-      owner_id: ownerId,
+      organization_id: orgId,
+      owner_id: req.user?.id || null,
     });
+
+    if (orgId) {
+      await Organization.findByIdAndUpdate(orgId, {
+        $inc: { 'usage.citizens_this_month': 1 },
+      });
+    }
 
     return res.status(201).json({ message: 'Citizen created successfully.', citizen_info: citizen });
   } catch (storErr) {
@@ -150,7 +171,7 @@ async function updateCitizenProfile(req, res) {
   }
 
   try {
-    const filter = { cnic, ...ownerFilter(req) };
+    const filter = { cnic, ...orgFilter(req) };
     const citizen = await Citizen.findOneAndUpdate(filter, { $set: update }, { new: true }).lean();
     if (!citizen) return res.status(404).json({ detail: 'Citizen not found.' });
     return res.json({ message: 'Profile updated.', citizen_info: citizen });
@@ -160,15 +181,10 @@ async function updateCitizenProfile(req, res) {
   }
 }
 
-
-
-// GET /api/citizens  — list all citizens for the current admin
+// GET /api/citizens
 async function listCitizens(req, res) {
   try {
-    const filter = {};
-    if (req.user && req.user.role === 'organizer') {
-      filter.owner_id = req.user.id;
-    }
+    const filter = orgFilter(req);
     const citizens = await Citizen.find(filter)
       .select('cnic name father_name birth_date email phone')
       .sort({ name: 1 })
@@ -182,7 +198,7 @@ async function listCitizens(req, res) {
 // POST /api/citizens/bulk
 async function bulkCreateCitizens(req, res) {
   const { citizens } = req.body || {};
-  const ownerId = getOwnerId(req);
+  const orgId = getOrgId(req);
 
   if (!Array.isArray(citizens) || citizens.length === 0) {
     return res.status(400).json({ detail: 'citizens array is required.' });
@@ -211,11 +227,10 @@ async function bulkCreateCitizens(req, res) {
     }
 
     try {
-      const existing = await Citizen.findOne({ cnic: cleanCnic, owner_id: ownerId }).lean();
+      const existing = await Citizen.findOne({ cnic: cleanCnic, organization_id: orgId }).lean();
       if (existing) {
-        // Update with any new info provided
         await Citizen.updateOne(
-          { cnic: cleanCnic, owner_id: ownerId },
+          { cnic: cleanCnic, organization_id: orgId },
           { $set: {
             name: row.name.trim(),
             ...(row.father_name && { father_name: row.father_name.trim() }),
@@ -233,7 +248,8 @@ async function bulkCreateCitizens(req, res) {
           birth_date: row.birth_date || '',
           email: (row.email || '').trim(),
           phone: (row.phone || '').trim(),
-          owner_id: ownerId,
+          organization_id: orgId,
+          owner_id: req.user?.id || null,
         });
         results.saved++;
       }
@@ -245,6 +261,12 @@ async function bulkCreateCitizens(req, res) {
         results.skipped++;
       }
     }
+  }
+
+  if (orgId && results.saved > 0) {
+    await Organization.findByIdAndUpdate(orgId, {
+      $inc: { 'usage.citizens_this_month': results.saved },
+    });
   }
 
   return res.json({

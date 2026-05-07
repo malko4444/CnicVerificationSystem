@@ -17,15 +17,19 @@ const CitizenSchema = new mongoose.Schema(
     phone: { type: String, default: '' },
     email: { type: String, default: '' },
     address: { type: String, default: '' },
-    // Multi-tenant: which organizer owns this citizen record
     owner_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
+    organization_id: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
   }
 );
 
-// Unique CNIC per owner (organizers have isolated namespaces)
-CitizenSchema.index({ cnic: 1, owner_id: 1 }, { unique: true });
+CitizenSchema.index({ cnic: 1, organization_id: 1 }, { unique: true });
 
 module.exports = mongoose.model('Citizen', CitizenSchema);

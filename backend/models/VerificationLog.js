@@ -12,6 +12,12 @@ const VerificationLogSchema = new mongoose.Schema(
     },
     ip_address: { type: String, default: null },
     user_agent: { type: String, default: null },
+    organization_id: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: { createdAt: 'verified_at', updatedAt: false },

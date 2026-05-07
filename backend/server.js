@@ -10,7 +10,7 @@ const { shutdownOcr } = require('./services/ocrService');
 
 const app = express();
 
-// ─── Rate limiters (no external package) ────────────────────────────────────
+// Rate limiters
 function createRateLimiter(opts) {
   const windowMs = opts.windowMs || 60000;
   const max = opts.max || 30;
@@ -35,11 +35,20 @@ const loginLimiter = createRateLimiter({ windowMs: 15 * 60000, max: 10, message:
 const verifyLimiter = createRateLimiter({ windowMs: 60000, max: 60, message: 'Too many verification requests.' });
 const uploadLimiter = createRateLimiter({ windowMs: 60000, max: 20, message: 'Too many upload requests.' });
 
-// ─── Middleware ───────────────────────────────────────────────────────────────
+// Stripe webhook — must be registered BEFORE express.json() parses the body
+const billing = require('./controllers/billingController');
+app.post(
+  '/api/billing/webhook',
+  express.raw({ type: 'application/json' }),
+  (req, _res, next) => { req.rawBody = req.body; next(); },
+  billing.handleWebhook
+);
+
+// Middleware
 const corsOrigin = process.env.CORS_ORIGIN || 'http://localhost:3000';
 app.use(cors({
   origin: (origin, cb) => {
-    if (!origin) return cb(null, true); // non-browser / curl
+    if (!origin) return cb(null, true);
     const allowed = corsOrigin === '*' ? true : corsOrigin.split(',').map(s => s.trim()).includes(origin);
     cb(null, allowed ? origin : new Error('Not allowed by CORS'));
   },
@@ -49,16 +58,15 @@ app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('tiny'));
 
-// Apply rate limiters
 app.use('/api/auth/login', loginLimiter);
 app.use('/verify-qr', verifyLimiter);
 app.use('/upload-cnic', uploadLimiter);
 app.use('/decode-qr-image', uploadLimiter);
 
-// ─── Routes ───────────────────────────────────────────────────────────────────
+// Routes
 app.use(routes);
 
-// ─── Global error handler ────────────────────────────────────────────────────
+// Global error handler
 app.use((err, _req, res, _next) => {
   console.error('Unhandled error:', err);
   const status = err.status || 500;
@@ -66,7 +74,7 @@ app.use((err, _req, res, _next) => {
   res.status(status).json({ detail });
 });
 
-// ─── Scheduled QR cleanup ────────────────────────────────────────────────────
+// Scheduled QR cleanup (runs hourly)
 function scheduleQrCleanup() {
   const HOUR_MS = 60 * 60 * 1000;
   async function runCleanup() {
@@ -86,7 +94,7 @@ function scheduleQrCleanup() {
   return setInterval(runCleanup, HOUR_MS);
 }
 
-// ─── Seed super admin ────────────────────────────────────────────────────────
+// Seed super admin
 async function seedSuperAdmin() {
   const User = require('./models/User');
   const email = process.env.SUPER_ADMIN_EMAIL;
@@ -101,7 +109,6 @@ async function seedSuperAdmin() {
   try {
     const existing = await User.findOne({ email: email.toLowerCase() });
     if (existing) {
-      // Ensure it has the right role
       if (existing.role !== 'super_admin') {
         existing.role = 'super_admin';
         await existing.save();
@@ -127,7 +134,7 @@ async function start() {
 
     const server = app.listen(PORT, () => {
       console.log('');
-      console.log('CNIC VerificationPro started');
+      console.log('CNIC VerificationPro v2 (SaaS) started');
       console.log('Listening on http://0.0.0.0:' + PORT);
       console.log('CORS origin: ' + corsOrigin);
       console.log('');

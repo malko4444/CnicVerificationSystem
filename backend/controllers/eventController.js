@@ -1,36 +1,41 @@
+'use strict';
 const { v4: uuidv4 } = require('uuid');
 const Event = require('../models/Event');
 const EventRegistration = require('../models/EventRegistration');
 const Citizen = require('../models/Citizen');
 const QRCode = require('../models/QRCode');
+const Organization = require('../models/Organization');
 const { generateUniqueCode, createQrPayload, generateQrImageBase64 } = require('../services/qrService');
 const { isValidCnic, normalizeCnic } = require('../utils/validators');
 
-// Generate a short unique event ID
 function makeEventId() {
   return 'EVT' + uuidv4().replace(/-/g, '').slice(0, 8).toUpperCase();
 }
 
-// Build ownership filter based on user role
-function ownerFilter(req) {
-  if (req.user && req.user.role === 'organizer') {
-    return { owner_id: req.user.id };
+/** Returns { organization_id } filter for the current user, or {} for super_admin. */
+function orgFilter(req) {
+  if (req.user && req.user.role !== 'super_admin' && req.user.organization_id) {
+    return { organization_id: req.user.organization_id };
   }
-  return {}; // super_admin sees all
+  return {};
+}
+
+function getOrgId(req) {
+  return req.user?.organization_id || null;
 }
 
 // POST /api/events
 async function createEvent(req, res) {
   const { event_name, event_date, location, description, max_capacity } = req.body || {};
-
   if (!event_name || !event_date) {
     return res.status(400).json({ detail: 'event_name and event_date are required.' });
   }
-
   const parsedDate = new Date(event_date);
   if (isNaN(parsedDate.getTime())) {
     return res.status(400).json({ detail: 'Invalid event_date format.' });
   }
+
+  const orgId = getOrgId(req);
 
   try {
     const event = await Event.create({
@@ -41,7 +46,15 @@ async function createEvent(req, res) {
       description: description || '',
       max_capacity: Number(max_capacity) || 0,
       owner_id: req.user ? req.user.id : null,
+      organization_id: orgId,
     });
+
+    if (orgId) {
+      await Organization.findByIdAndUpdate(orgId, {
+        $inc: { 'usage.events_total': 1 },
+      });
+    }
+
     return res.status(201).json(event);
   } catch (err) {
     console.error('createEvent error:', err);
@@ -52,7 +65,7 @@ async function createEvent(req, res) {
 // GET /api/events
 async function listEvents(req, res) {
   try {
-    const filter = ownerFilter(req);
+    const filter = orgFilter(req);
     const events = await Event.find(filter).sort({ event_date: -1 }).lean();
 
     const enriched = await Promise.all(
@@ -75,7 +88,7 @@ async function listEvents(req, res) {
 // GET /api/events/:event_id
 async function getEvent(req, res) {
   try {
-    const filter = { event_id: req.params.event_id, ...ownerFilter(req) };
+    const filter = { event_id: req.params.event_id, ...orgFilter(req) };
     const event = await Event.findOne(filter).lean();
     if (!event) return res.status(404).json({ detail: 'Event not found.' });
 
@@ -99,9 +112,8 @@ async function updateEvent(req, res) {
       update[field] = field === 'event_date' ? new Date(req.body[field]) : req.body[field];
     }
   }
-
   try {
-    const filter = { event_id: req.params.event_id, ...ownerFilter(req) };
+    const filter = { event_id: req.params.event_id, ...orgFilter(req) };
     const event = await Event.findOneAndUpdate(filter, { $set: update }, { new: true }).lean();
     if (!event) return res.status(404).json({ detail: 'Event not found.' });
     return res.json(event);
@@ -114,7 +126,7 @@ async function updateEvent(req, res) {
 // DELETE /api/events/:event_id
 async function deleteEvent(req, res) {
   try {
-    const filter = { event_id: req.params.event_id, ...ownerFilter(req) };
+    const filter = { event_id: req.params.event_id, ...orgFilter(req) };
     const event = await Event.findOneAndDelete(filter);
     if (!event) return res.status(404).json({ detail: 'Event not found.' });
     await EventRegistration.deleteMany({ event_id: req.params.event_id });
@@ -131,23 +143,15 @@ async function registerCnicForEvent(req, res) {
   if (!cnic) return res.status(400).json({ detail: 'cnic is required.' });
 
   try {
-    const citizenFilter = { cnic, ...ownerFilter(req) };
-    const eventFilter = { event_id: req.params.event_id, ...ownerFilter(req) };
-
+    const filter = orgFilter(req);
     const [citizen, event] = await Promise.all([
-      Citizen.findOne(citizenFilter).lean(),
-      Event.findOne(eventFilter).lean(),
+      Citizen.findOne({ cnic, ...filter }).lean(),
+      Event.findOne({ event_id: req.params.event_id, ...filter }).lean(),
     ]);
 
-    if (!citizen) {
-      return res.status(404).json({ detail: 'Citizen not found. Please scan the CNIC image first.' });
-    }
-    if (!event) {
-      return res.status(404).json({ detail: 'Event not found.' });
-    }
-    if (!event.is_active) {
-      return res.status(400).json({ detail: 'Event is not active.' });
-    }
+    if (!citizen) return res.status(404).json({ detail: 'Citizen not found. Please scan the CNIC image first.' });
+    if (!event) return res.status(404).json({ detail: 'Event not found.' });
+    if (!event.is_active) return res.status(400).json({ detail: 'Event is not active.' });
 
     if (event.max_capacity > 0) {
       const count = await EventRegistration.countDocuments({ event_id: event.event_id });
@@ -168,9 +172,7 @@ async function registerCnicForEvent(req, res) {
       citizen_name: citizen.name,
     });
   } catch (err) {
-    if (err.code === 11000) {
-      return res.status(409).json({ detail: 'This CNIC is already registered for this event.' });
-    }
+    if (err.code === 11000) return res.status(409).json({ detail: 'This CNIC is already registered for this event.' });
     console.error('registerCnicForEvent error:', err);
     return res.status(500).json({ detail: err.message });
   }
@@ -180,10 +182,7 @@ async function registerCnicForEvent(req, res) {
 async function unregisterCnicFromEvent(req, res) {
   try {
     const cnic = req.params.attendee_cnic || req.params.cnic;
-    const result = await EventRegistration.findOneAndDelete({
-      event_id: req.params.event_id,
-      cnic,
-    });
+    const result = await EventRegistration.findOneAndDelete({ event_id: req.params.event_id, cnic });
     if (!result) return res.status(404).json({ detail: 'Registration not found.' });
     return res.json({ message: 'Registration removed.' });
   } catch (err) {
@@ -203,10 +202,7 @@ async function getEventRegistrations(req, res) {
     const byCnic = new Map(citizens.map((c) => [c.cnic, c]));
 
     const now = new Date();
-    const qrDocs = await QRCode.find({
-      cnic: { $in: cnics },
-      event_id: req.params.event_id,
-    }).lean();
+    const qrDocs = await QRCode.find({ cnic: { $in: cnics }, event_id: req.params.event_id }).lean();
     const qrByCnic = new Map(qrDocs.map((q) => [q.cnic, q]));
 
     const enriched = regs.map((r) => {
@@ -222,14 +218,7 @@ async function getEventRegistrations(req, res) {
         ? 'active'
         : 'inactive';
 
-      return {
-        ...r,
-        name: citizen.name || '',
-        father_name: citizen.father_name || '',
-        birth_date: citizen.birth_date || '',
-        qr_status,
-        qr_code: qr ? qr.qr_code : null,
-      };
+      return { ...r, name: citizen.name || '', father_name: citizen.father_name || '', birth_date: citizen.birth_date || '', qr_status, qr_code: qr ? qr.qr_code : null };
     });
 
     return res.json({ registrations: enriched, total: enriched.length });
@@ -243,70 +232,49 @@ async function getEventRegistrations(req, res) {
 async function issueTicket(req, res) {
   const { cnic: rawCnic, name, father_name, birth_date, validity_hours = 720 } = req.body || {};
   const cnic = normalizeCnic(rawCnic);
-
-  if (!isValidCnic(cnic)) {
-    return res.status(400).json({ detail: 'Invalid CNIC. Must be exactly 13 digits.' });
-  }
+  if (!isValidCnic(cnic)) return res.status(400).json({ detail: 'Invalid CNIC. Must be exactly 13 digits.' });
 
   const eventId = req.params.event_id;
-  const ownerId = req.user ? req.user.id : null;
+  const orgId = getOrgId(req);
+  const filter = orgFilter(req);
 
   try {
-    const eventFilter = { event_id: eventId, ...ownerFilter(req) };
-    const event = await Event.findOne(eventFilter).lean();
+    const [event] = await Promise.all([Event.findOne({ event_id: eventId, ...filter }).lean()]);
     if (!event) return res.status(404).json({ detail: 'Event not found.' });
     if (!event.is_active) return res.status(400).json({ detail: 'Event is not active.' });
 
-    // Find or create citizen (scoped to owner)
-    const citizenFilter = { cnic, owner_id: ownerId };
-    let citizen = await Citizen.findOne(citizenFilter).lean();
-
+    let citizen = await Citizen.findOne({ cnic, ...filter }).lean();
     if (!citizen) {
-      if (!name || !name.trim()) {
-        return res.status(404).json({
-          detail: 'Citizen not found in the system.',
-          citizen_not_found: true,
-        });
-      }
+      if (!name || !name.trim()) return res.status(404).json({ detail: 'Citizen not found in the system.', citizen_not_found: true });
       const created = await Citizen.create({
         cnic,
         name: name.trim(),
         father_name: (father_name || '').trim(),
         birth_date: birth_date || '',
-        owner_id: ownerId,
+        organization_id: orgId,
+        owner_id: req.user?.id || null,
       });
       citizen = created.toObject();
+      if (orgId) await Organization.findByIdAndUpdate(orgId, { $inc: { 'usage.citizens_this_month': 1 } });
     }
 
-    // Check capacity for new registrations only
     const existingReg = await EventRegistration.findOne({ event_id: eventId, cnic }).lean();
     if (!existingReg && event.max_capacity > 0) {
       const count = await EventRegistration.countDocuments({ event_id: eventId });
-      if (count >= event.max_capacity) {
-        return res.status(400).json({ detail: 'Event is at full capacity.' });
-      }
+      if (count >= event.max_capacity) return res.status(400).json({ detail: 'Event is at full capacity.' });
     }
 
-    // Register (upsert — idempotent)
     const reg = await EventRegistration.findOneAndUpdate(
       { event_id: eventId, cnic },
       { $setOnInsert: { event_id: eventId, cnic, status: 'registered', registered_by: 'admin' } },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
-    // Reuse an active, unexpired, unused QR if one already exists
     const now = new Date();
-    let qrDoc = await QRCode.findOne({
-      cnic,
-      event_id: eventId,
-      is_active: true,
-      expires_at: { $gt: now },
-      used_at: null,
-    }).lean();
+    let qrDoc = await QRCode.findOne({ cnic, event_id: eventId, is_active: true, expires_at: { $gt: now }, used_at: null }).lean();
 
     if (!qrDoc) {
-      const validityHours = Number(validity_hours) || 720;
-      const expiresAt = new Date(Date.now() + validityHours * 3600 * 1000);
+      const expiresAt = new Date(Date.now() + (Number(validity_hours) || 720) * 3600 * 1000);
       qrDoc = await QRCode.create({
         qr_code: generateUniqueCode(),
         cnic,
@@ -315,30 +283,17 @@ async function issueTicket(req, res) {
         expires_at: expiresAt,
         sync_status: 'synced',
         is_active: true,
+        organization_id: orgId,
       });
+      if (orgId) await Organization.findByIdAndUpdate(orgId, { $inc: { 'usage.qr_generated_this_month': 1 } });
     }
 
-    const payload = createQrPayload({
-      qrCode: qrDoc.qr_code,
-      cnic,
-      expiresAt: qrDoc.expires_at,
-      eventId,
-    });
+    const payload = createQrPayload({ qrCode: qrDoc.qr_code, cnic, expiresAt: qrDoc.expires_at, eventId });
     const qr_image_base64 = await generateQrImageBase64(payload);
 
     return res.status(201).json({
-      citizen: {
-        name: citizen.name,
-        father_name: citizen.father_name || '',
-        cnic: citizen.cnic,
-        birth_date: citizen.birth_date || '',
-      },
-      event: {
-        event_id: event.event_id,
-        event_name: event.event_name,
-        event_date: event.event_date,
-        location: event.location || '',
-      },
+      citizen: { name: citizen.name, father_name: citizen.father_name || '', cnic: citizen.cnic, birth_date: citizen.birth_date || '' },
+      event: { event_id: event.event_id, event_name: event.event_name, event_date: event.event_date, location: event.location || '' },
       qr_code: qrDoc.qr_code,
       qr_image_base64,
       expires_at: qrDoc.expires_at,
@@ -351,14 +306,4 @@ async function issueTicket(req, res) {
   }
 }
 
-module.exports = {
-  createEvent,
-  listEvents,
-  getEvent,
-  updateEvent,
-  deleteEvent,
-  registerCnicForEvent,
-  unregisterCnicFromEvent,
-  getEventRegistrations,
-  issueTicket,
-};
+module.exports = { createEvent, listEvents, getEvent, updateEvent, deleteEvent, registerCnicForEvent, unregisterCnicFromEvent, getEventRegistrations, issueTicket };

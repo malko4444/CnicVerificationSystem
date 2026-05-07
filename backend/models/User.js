@@ -20,6 +20,15 @@ const UserSchema = new mongoose.Schema(
       index: true,
     },
     organization_name: { type: String, default: '', trim: true },
+
+    // Multi-tenancy
+    organization_id: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      default: null,
+      index: true,
+    },
+
     is_active: { type: Boolean, default: true },
     smtp_config: {
       host:       { type: String, default: 'smtp.gmail.com' },
@@ -35,7 +44,6 @@ const UserSchema = new mongoose.Schema(
   }
 );
 
-// Hash password before save
 UserSchema.pre('save', async function (next) {
   if (!this.isModified('password')) return next();
   try {
@@ -47,18 +55,15 @@ UserSchema.pre('save', async function (next) {
   }
 });
 
-// Compare password
 UserSchema.methods.comparePassword = async function (plain) {
   return bcrypt.compare(plain, this.password);
 };
 
-// Never expose password in JSON output
 UserSchema.methods.toJSON = function () {
   const obj = this.toObject();
   delete obj.password;
-  // Mask SMTP password so it never leaks to the frontend
   if (obj.smtp_config && obj.smtp_config.pass) {
-    obj.smtp_config.pass = obj.smtp_config.pass ? '••••••••••••••••' : '';
+    obj.smtp_config.pass = obj.smtp_config.pass ? '****************' : '';
   }
   return obj;
 };
